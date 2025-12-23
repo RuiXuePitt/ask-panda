@@ -52,12 +52,12 @@ import sqlite3
 import os
 import argparse
 import numpy as np
+import requests
 import google.generativeai as genai
 from pathlib import Path
 from clients.SQLcritic import SQLcriticClient
 from tools.context_memory import ContextMemory
 import tools.embedder as _embedder
-# from tools.server_utils import call_model_with_failover
 
 MAX_DISCUSS = 3
 FIELDS_LIMIT = 10
@@ -76,6 +76,13 @@ sys.path.append(str(current_dir.parent / "tools"))
     # print("Schema Vector Database Generated! \n")
 
 schema_path = current_dir.parent / "resources" / "cric_schema.txt"
+schemas = []
+with open(schema_path, 'r') as f:
+    for line in f:
+        if line.startswith("  - "):
+            field = line[4:].split()[0]
+            schemas.append(field.lower())
+
 CRICdb_path = current_dir.parent / "resources" / "queuedata.db"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -192,94 +199,31 @@ def need_CRIC(question: str, model: str = "auto") -> bool:
     if "no"  in resp_text: return False
     return ans_yes_or_no(resp_text)
 
-def llm_suggest_fields(question: str, schema_text: str, model: str = "auto") -> list[str]:
 
-    """
-    Use LLM to analyze the CRIC schema and suggest relevant fields.
-    Returns a list of column names.
+def llm_generate_SQL(question: str, fields: list[str]) -> str:
+    prompt = (
+        "Output ONLY a single SQL query as the answer.\n"
+        "<Suggested Schema>\n"
+        f"{" ".join(fields)}\n"
+        "<Question>\n"
+        f"{question.strip()}\n"
+        "<SQL query>\n"
+    )
 
-    The fields are selected according to the cric_schema.txt, which was
-    generated from Paul's json2db repository. This work flow shall be
-    automated in the near future.
+    resp = requests.post(
+        "http://127.0.0.1:8001/v1/chat/completions",
+        json = {
+            "model": "AI4SciNoob/CRICFineTune",
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 128,
+            "temperature": 0,
+            "stop": ["\n"]
+        },
 
-    The maximum number of fields is set by 'FIELDS_LIMIT'.
-    If there are more fields suggested, the fields are embedded and
-    calculated similarities with the question keywords by KeyBERT().
-    Then the top fields are selected after ranking.
-    """
-
-    prompt = f"""
-    You are given the CRIC queuedata database schema.
-
-    Schema excerpt:
-    {schema_text}
-
-    Question: "{question}"
-
-    Which fields (columns) are most relevant to answer this question?
-    Output only a comma-separated list of field names, without explanations.
-    """
-
-    # Ask LLM model
-    ans, prompt_tokens, total_tokens = _call_llm(model, prompt)
-    # print("\n Field Suggestor Prompt Tokens: ", prompt_tokens, ", Total Tokens: ", total_tokens)
-    ans = ans.strip()
-    fields = [f.strip() for f in ans.split(",") if f.strip()]
-
-    # rank and filter out fields
-    # using KeyBERT to extract keywords from a question
-    keywords_tuple = keyword_model.extract_keywords(question, keyphrase_ngram_range=(1, 1), stop_words=None)
-    keywords = [kw for kw, _ in keywords_tuple]
-
-    # print("keywords ", keywords)
-    # print("original recommended fields ", fields)
-
-    k_embs = np.array(embedder.embed_documents(keywords))
-    k_score = np.mean(k_embs, axis=0)
-
-    fields_similarity = []
-    for i in range(len(fields)):
-        f_score = np.array(embedder.embed_query(fields[i]))
-        fields_similarity.append([fields[i], cos_sim(f_score, k_score)])
-
-    fields_similarity = sorted(fields_similarity, key= lambda x: x[1], reverse=True)
-
-    top_fields = [f for f, _ in fields_similarity[:FIELDS_LIMIT]]
-
-    return top_fields
-
-def llm_generate_SQL(question: str, fields: list[str], model: str = "auto") -> str:
-
-    prompt = f"""
-    You are given the question that requires CRIC database data
-
-    Fields:
-    {fields}
-
-    Table:
-    {TABLE}
-
-    Question: "{question}"
-
-    According to the fields and the question, please generate a SQL query to fetch
-    the data from the CRIC database.
-
-    Rules:
-    1. Since we are using SQLite, please generate SQL query that could be executed by SQLite.
-    2. Avoid guessing unknown column values.
-    3. If the question is conceptual or descriptive and does not map to numeric or categorical data,
-       generate a simple SELECT statement that lists the most relevant columns without a WHERE clause.
-    4. Output only the raw SQL statement, without markdown, explanation, or comments.
-    5. Do NOT generate SQL statments that could modify the database.
-    6. If the question is conceptual or descriptive and does not map to numeric or categorical data,
-       limit the maximum returned rows to be {ROWS_LIMIT}.
-    """
-    # Ask LLM model
-    sql_text, prompt_tokens, total_tokens = _call_llm(model, prompt)
-
-    if "```sql" in sql_text or "```" in sql_text:
-        sql_text = sql_text.replace("```sql", "").replace("```", "").strip()
-    # print("\n SQL generation Prompt Tokens: ", prompt_tokens, ", Total Tokens: ", total_tokens)
+        timeout=60
+    )
+    
+    sql_text = resp.json()["choices"][0]["message"]["content"].strip()
 
     return sql_text
 
@@ -303,13 +247,30 @@ class CRICanalysisClient:
     def is_related(self, question: str) -> bool:
         return need_CRIC(question, self.model)
 
-    def suggest_fields(self, question: str):
-        fields = llm_suggest_fields(question, self.schema_text, self.model)
-        # print(f"[Gemini-suggested fields for '{question}'] → {fields}")
+    def suggest_fields(self, question: str) -> list[str]:
+        sgst_fields = set()
+        keywords_tuple = keyword_model.extract_keywords(question, keyphrase_ngram_range=(1, 1), stop_words=None)
+        match_tuple = keyword_model.extract_keywords(question, candidates = schemas, stop_words=None, keyphrase_ngram_range=(1,1))
+        keywords = [kw for kw, _ in keywords_tuple]
+
+        for token in keywords:
+            for f in schemas:
+                if (token.lower() in f.lower() or f.lower() in token.lower()):
+                    sgst_fields.add(f)
+
+        for token in keywords:
+            if "parameter" in token.lower():
+                sgst_fields.add("params")
+                break
+
+        for k, _ in match_tuple:
+            sgst_fields.add(k)
+        fields = sorted(sgst_fields)
+
         return fields
 
     def generate_SQL(self, question: str, fields: list[str]):
-        self.SQLquery = llm_generate_SQL(question, fields, self.model)
+        self.SQLquery = llm_generate_SQL(question, fields)
         print(f"\n SQL query -> {self.SQLquery}")
         return self.SQLquery
 
@@ -378,22 +339,25 @@ class CRICanalysisClient:
         Unified ask() method to match the interface of other agents.
         Returns an answer string based on CRIC database query.
         """
-        critic_client = SQLcriticClient(question, None)
+        # critic_client = SQLcriticClient(question, None)
         fields = self.suggest_fields(question)
-        ques = str(question)
-        # two client discussion, no more than MAX_DISCUSS rounds
-        _bool = True
-        for _ in range(MAX_DISCUSS):
-            SQLquery = self.generate_SQL(ques, fields)
-            critic_client.query = SQLquery
-            _bool, _suggestion = critic_client.criticize()
-            if (_bool):
-                break
-            ques = str(question) + " " + _suggestion
-        if not _bool:
-            ans = f"Could not generate a valid SQL query after {MAX_DISCUSS} attempts. Please rephrase your question."
-            return ans
-
+        # ques = str(question)
+        # # two client discussion, no more than MAX_DISCUSS rounds
+        # _bool = True
+        # for _ in range(MAX_DISCUSS):
+        SQLquery = self.generate_SQL(question, fields)
+        #     critic_client.query = SQLquery
+        #     _bool, _suggestion = critic_client.criticize()
+        #     if (_bool):
+        #         break
+        #     ques = str(question) + " " + _suggestion
+        # if not _bool:
+        #     ans = f"Could not generate a valid SQL query after {MAX_DISCUSS} attempts. Please rephrase your question."
+        #     return ans
+        suffix = "<|sql_end|>"
+        if SQLquery.endswith(suffix):
+            SQLquery = SQLquery[:-len(suffix)]
+        print(SQLquery)
         # Execute SQL and get answer
         result = self.execute_SQL(SQLquery)
         if result["success"]:
